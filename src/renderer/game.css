@@ -1,0 +1,17 @@
+/* Official demo theme. Developers may replace these game-specific values at build time. */
+.fc-say-box-main.fc-say-box-image-requested {
+  --fc-say-image-aspect-ratio: 3 / 1;
+  --fc-say-image-padding: clamp(2em, 5vw, 4em) clamp(1em, 3vw, 2em) clamp(1.5em, 4vw, 3em);
+}
+
+/* This artwork has a tall name badge; keep text below it independently of slice widths. */
+.fc-say-box-main.fc-say-box-nine-requested {
+  --fc-say-box-padding: 6em 3.5em 5.5em;
+  --fc-say-main-min-height: 18em;
+}
+
+/* 1254px / 3 = 418px per source tile. At scale .5, opposite corners
+   need 418px plus a 1px center; allow space for the CSS box border too. */
+.fc-say-box-main.fc-say-box-nine-requested.fc-say-box-nine-thirds {
+  --fc-say-main-min-height: max(18em, 422px);
+}

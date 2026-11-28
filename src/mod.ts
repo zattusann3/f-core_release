@@ -1,5 +1,6 @@
 export { createPluginContext } from "./context.ts";
 export { evaluateExpression } from "./expression.ts";
+export { parseAuthoringLine, parseAuthoringScenario, parseRubyText } from "./parser/authoring.ts";
 export { parseScenario } from "./parser.ts";
 export { applyRenderCommands } from "./renderer.ts";
 export { executeCommand } from "./runtime.ts";
@@ -9,6 +10,18 @@ export { AudioError, isAudioError } from "./audio/types.ts";
 export { StandardAudioAdapter } from "./audio/standardAdapter.ts";
 export { AssetManager, parseReleaseDirective } from "./assets/asset_manager.ts";
 export type { CommandIR, CommandResult, ExecuteOptions } from "./runtime.ts";
+export type {
+  AuthoringBlinkCommand,
+  AuthoringClearCommand,
+  AuthoringCommand,
+  AuthoringHideCommand,
+  AuthoringLayer,
+  AuthoringNode,
+  AuthoringOverlayCommand,
+  AuthoringOverlayPart,
+  AuthoringTextNode,
+  RubyTextSegment,
+} from "./parser/authoring.ts";
 export type {
   AssetHandle,
   AssetKind,
@@ -24,15 +37,19 @@ export type {
   AudioErrorCode,
   AudioPort,
   CoreAudioState,
-  OpaqueCommandEnvelope,
 } from "./audio/types.ts";
 export type {
+  OpaqueCommandEnvelope,
   PluginArgs,
   PluginContext,
   PluginModule,
   RenderCommand,
+  SafeClassName,
   SafeCSSVarKey,
   SafeTag,
+  SafeToken,
+  TextSegment,
   VarsApi,
   VarValue,
 } from "./types.ts";
+export type { WaitPayload, WaitTarget } from "./system/types.ts";

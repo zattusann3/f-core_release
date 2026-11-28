@@ -1,4 +1,4 @@
-import { assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "jsr:@std/assert";
 import { ScenarioSession } from "../src/session.ts";
 import type { CommandIR } from "../src/runtime.ts";
 
@@ -155,6 +155,232 @@ Deno.test("ScenarioSession: save/load restores suspended render commands", async
     assertEquals(resumed, []);
     assertEquals(restored.currentLabel, "end");
     assertEquals(restored.currentIndex, 0);
+  } finally {
+    source.close();
+    restored?.close();
+  }
+});
+
+Deno.test("ScenarioSession: suspend dispatches wait envelope and resume advances", async () => {
+  const envelopes: unknown[] = [];
+  const scenario: Record<string, CommandIR[]> = {
+    start: [
+      { op: "say", args: { text: "wait placeholder" } },
+      { op: "say", args: { text: "after wait" } },
+    ],
+  };
+
+  const session = new ScenarioSession(
+    undefined,
+    undefined,
+    {
+      onSystemCommand: (envelope) => {
+        envelopes.push(envelope);
+      },
+    },
+  );
+
+  try {
+    await session.loadScenario(scenario, "start");
+
+    await session.suspend({
+      target: "animation",
+      characterId: "kuu",
+      part: "base",
+      timeout: 800,
+    });
+
+    assertEquals(session.status, "waiting");
+    assert(session.currentWait !== null);
+    assert(session.currentWait.requestId.startsWith("wait-"));
+    const requestId = session.currentWait.requestId;
+    assertEquals(session.currentWait, {
+      requestId,
+      target: "animation",
+      characterId: "kuu",
+      part: "base",
+      targetSelector: "#fc-char-kuu .fc-part-base",
+      timeout: 800,
+    });
+    assertEquals(envelopes, [
+      {
+        namespace: "system",
+        action: "wait",
+        payload: {
+          requestId,
+          target: "animation",
+          characterId: "kuu",
+          part: "base",
+          targetSelector: "#fc-char-kuu .fc-part-base",
+          timeout: 800,
+        },
+      },
+    ]);
+    await assertRejects(
+      () => session.step(),
+      Error,
+      "session is waiting",
+    );
+
+    await session.resume("wait-stale");
+    assertEquals(session.status, "waiting");
+    assertEquals(session.currentIndex, 0);
+
+    await session.resume(requestId);
+    assertEquals(session.status, "playing");
+    assertEquals(session.currentWait, null);
+    assertEquals(session.currentIndex, 1);
+
+    const render = await session.step();
+    assertEquals(render?.length, 1);
+    assertEquals(session.currentIndex, 2);
+  } finally {
+    session.close();
+  }
+});
+
+Deno.test("ScenarioSession: wait command suspends without executing worker plugin", async () => {
+  const envelopes: unknown[] = [];
+  const scenario: Record<string, CommandIR[]> = {
+    start: [
+      {
+        op: "wait",
+        args: {
+          target: "time",
+          timeout: 25,
+        },
+      },
+      { op: "say", args: { text: "after wait" } },
+    ],
+  };
+
+  const session = new ScenarioSession(
+    undefined,
+    undefined,
+    {
+      onSystemCommand: (envelope) => {
+        envelopes.push(envelope);
+      },
+    },
+  );
+
+  try {
+    await session.loadScenario(scenario, "start");
+
+    const render = await session.step();
+    assertEquals(render, []);
+    assertEquals(session.status, "waiting");
+    assertEquals(session.currentIndex, 0);
+    assert(session.currentWait !== null);
+    assert(session.currentWait.requestId.startsWith("wait-"));
+    const requestId = session.currentWait.requestId;
+    assertEquals(session.currentWait, {
+      requestId,
+      target: "time",
+      timeout: 25,
+    });
+    assertEquals(envelopes, [
+      {
+        namespace: "system",
+        action: "wait",
+        payload: {
+          requestId,
+          target: "time",
+          timeout: 25,
+        },
+      },
+    ]);
+
+    await session.resume(requestId);
+    const next = await session.step();
+    assertEquals(next?.length, 1);
+    assertEquals(session.currentIndex, 2);
+  } finally {
+    session.close();
+  }
+});
+
+Deno.test("ScenarioSession: unsupported wait target skips without entering waiting", async () => {
+  const envelopes: unknown[] = [];
+  const scenario: Record<string, CommandIR[]> = {
+    start: [
+      {
+        op: "wait",
+        args: {
+          target: "audio",
+          timeout: 25,
+        },
+      },
+      { op: "say", args: { text: "after wait" } },
+    ],
+  };
+
+  const session = new ScenarioSession(
+    undefined,
+    undefined,
+    {
+      onSystemCommand: (envelope) => {
+        envelopes.push(envelope);
+      },
+    },
+  );
+
+  try {
+    await session.loadScenario(scenario, "start");
+
+    const render = await session.step();
+    assertEquals(render, []);
+    assertEquals(session.status, "playing");
+    assertEquals(session.currentWait, null);
+    assertEquals(session.currentIndex, 1);
+    assertEquals(envelopes, []);
+
+    const next = await session.step();
+    assertEquals(next?.length, 1);
+    assertEquals(session.currentIndex, 2);
+  } finally {
+    session.close();
+  }
+});
+
+Deno.test("ScenarioSession: save/load restores wait state", async () => {
+  const scenario: Record<string, CommandIR[]> = {
+    start: [
+      { op: "say", args: { text: "wait placeholder" } },
+      { op: "say", args: { text: "after wait" } },
+    ],
+  };
+
+  const source = new ScenarioSession();
+  let restored: ScenarioSession | null = null;
+  try {
+    await source.loadScenario(scenario, "start");
+    await source.suspend({
+      target: "time",
+      timeout: 120,
+    });
+    const saveData = source.exportSaveData();
+
+    restored = new ScenarioSession();
+    await restored.loadScenario(scenario, "start");
+    restored.importSaveData(saveData);
+
+    assertEquals(restored.status, "waiting");
+    assert(restored.currentWait !== null);
+    assert(restored.currentWait.requestId.startsWith("wait-"));
+    const requestId = restored.currentWait.requestId;
+    assertEquals(restored.currentWait, {
+      requestId,
+      target: "time",
+      timeout: 120,
+    });
+    assertEquals(restored.currentLabel, "start");
+    assertEquals(restored.currentIndex, 0);
+
+    await restored.resume(requestId);
+    assertEquals(restored.status, "playing");
+    assertEquals(restored.currentWait, null);
+    assertEquals(restored.currentIndex, 1);
   } finally {
     source.close();
     restored?.close();

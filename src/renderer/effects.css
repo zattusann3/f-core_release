@@ -1,0 +1,38 @@
+@keyframes fc-shake {
+  0% {
+    transform: translate3d(calc(var(--fc-shake-intensity, 0) * -1px), 0, 0);
+  }
+
+  25% {
+    transform: translate3d(calc(var(--fc-shake-intensity, 0) * 1px), 0, 0);
+  }
+
+  50% {
+    transform: translate3d(calc(var(--fc-shake-intensity, 0) * -1px), 0, 0);
+  }
+
+  75% {
+    transform: translate3d(calc(var(--fc-shake-intensity, 0) * 1px), 0, 0);
+  }
+
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+#fc-layer-message {
+  --fc-shake-intensity: 0;
+  --fc-shake-play-state: paused;
+  --fc-text-color: #ffffff;
+  padding: 16px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--fc-text-color, white);
+  animation-name: fc-shake;
+  animation-duration: 120ms;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+  animation-play-state: var(--fc-shake-play-state, paused);
+}

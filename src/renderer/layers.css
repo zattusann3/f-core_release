@@ -1,0 +1,43 @@
+#fc-layer-bg,
+#fc-layer-mid,
+#fc-layer-fg,
+#fc-layer-message,
+#fc-layer-system {
+  position: absolute;
+  inset: 0;
+}
+
+#fc-layer-bg {
+  z-index: 0;
+  pointer-events: none;
+}
+
+#fc-layer-mid {
+  z-index: 10;
+  pointer-events: none;
+  overflow: visible;
+}
+
+#fc-layer-fg {
+  z-index: 20;
+  pointer-events: none;
+}
+
+#fc-layer-message {
+  z-index: 30;
+  pointer-events: auto;
+}
+
+#fc-layer-system {
+  z-index: 40;
+  pointer-events: none;
+}
+
+#fc-layer-bg img:not(.fc-character-part),
+#fc-layer-mid img:not(.fc-blink-node):not(.fc-character-part),
+#fc-layer-fg img:not(.fc-character-part) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}

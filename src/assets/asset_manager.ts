@@ -414,11 +414,13 @@ function toRequestPriority(priority: AssetPriority): RequestPriority {
   }
 }
 
-function normalizeTransformResult(value: Uint8Array | ArrayBuffer): Uint8Array {
+function normalizeTransformResult(value: Uint8Array | ArrayBuffer): ArrayBuffer {
   if (value instanceof Uint8Array) {
-    return value;
+    const copy = new Uint8Array(value.byteLength);
+    copy.set(value);
+    return copy.buffer;
   }
-  return new Uint8Array(value);
+  return value;
 }
 
 function createDeferred<T>(): {

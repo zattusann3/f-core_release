@@ -4,7 +4,7 @@ Run commands from the repository root unless a command says otherwise.
 特に指定がない限り、リポジトリルートで実行してください。
 
 ```sh
-cd /Users/ishikawasakuraichirou/f-core20260403
+cd f-core20260403
 ```
 
 ## Setup / セットアップ
@@ -23,10 +23,10 @@ cd /Users/ishikawasakuraichirou/f-core20260403
 
 ## Demo Assets / デモ用アセット配置
 
-| Command                                 | EN                                                                                               | JA                                                                                                     |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
-| `mkdir -p public/assets`                | Create the demo asset directory used by both Vite/Tauri and `demo:serve`.                       | Vite/Tauri と `demo:serve` の両方で使うデモアセット配置先を作成します。                              |
-| `cp <your-image>.jpg public/assets/sample.jpg` | Place a sample image referenced by the built-in demo scenario.                                   | 内蔵デモシナリオが参照するサンプル画像を配置します。                                                   |
+| Command                                        | EN                                                                        | JA                                                                      |
+| ---------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `mkdir -p public/assets`                       | Create the demo asset directory used by both Vite/Tauri and `demo:serve`. | Vite/Tauri と `demo:serve` の両方で使うデモアセット配置先を作成します。 |
+| `cp <your-image>.jpg public/assets/sample.jpg` | Place a sample image referenced by the built-in demo scenario.            | 内蔵デモシナリオが参照するサンプル画像を配置します。                    |
 
 ## Tests and Checks / テスト・検証
 

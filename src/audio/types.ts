@@ -1,13 +1,4 @@
-/**
- * Generic opaque command envelope.
- * The core can forward this envelope without understanding its payload shape.
- */
-export type OpaqueCommandEnvelope = {
-  namespace: string;
-  action: string;
-  payload: unknown;
-  requestId?: string;
-};
+import type { OpaqueCommandEnvelope } from "../types.ts";
 
 /**
  * Audio-specific envelope alias.

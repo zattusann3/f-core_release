@@ -1,21 +1,25 @@
 import type { PluginArgs, PluginContext } from "../types.ts";
 
+type AssetLayer = "bg" | "mid" | "fg";
+
 const ASSET_SRC_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const ALLOWED_ASSET_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif"]);
+const LAYER_IDS: Record<AssetLayer, string> = {
+  bg: "fc-layer-bg",
+  mid: "fc-layer-mid",
+  fg: "fc-layer-fg",
+};
 
 export function execute(context: PluginContext, args: PluginArgs): void {
-  const assetType = args["type"];
+  const assetType = parseAssetType(args["type"]);
   const rawSrc = args["src"];
 
-  if (assetType !== "bg" && assetType !== "fg") {
-    throw new Error("asset.type must be 'bg' or 'fg'");
-  }
   if (typeof rawSrc !== "string" || !isSafeAssetSrc(rawSrc)) {
     throw new Error("asset.src must be a safe filename");
   }
 
-  const layerId = assetType === "bg" ? "fc-bg-layer" : "fc-fg-layer";
-  const seqKey = assetType === "bg" ? "asset_bg_seq" : "asset_fg_seq";
+  const layerId = LAYER_IDS[assetType];
+  const seqKey = `asset_${assetType}_seq`;
   const previousSeq = context.vars.get(seqKey);
   const nextSeq = typeof previousSeq === "number" ? previousSeq + 1 : 1;
 
@@ -34,6 +38,13 @@ export function execute(context: PluginContext, args: PluginArgs): void {
     src: rawSrc,
   });
   context.next();
+}
+
+function parseAssetType(value: unknown): AssetLayer {
+  if (value === "bg" || value === "mid" || value === "fg") {
+    return value;
+  }
+  throw new Error("asset.type must be 'bg', 'mid', or 'fg'");
 }
 
 function isSafeAssetSrc(src: string): boolean {

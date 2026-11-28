@@ -1,0 +1,172 @@
+.fc-rich-text {
+  line-height: 2;
+  padding-top: 0.5em;
+  overflow-wrap: anywhere;
+}
+
+.fc-ruby {
+  ruby-position: over;
+}
+
+.fc-ruby-reading {
+  font-size: 0.5em;
+}
+
+/* Author styles can override these bounded, named hooks in their own stylesheet. */
+.fc-say-style-whisper {
+  --fc-say-text-color: #d4d4e7;
+  color: var(--fc-say-text-color);
+  font-size: 0.9em;
+  font-style: italic;
+}
+
+.fc-say-style-shout {
+  --fc-say-text-color: #fff0a6;
+  color: var(--fc-say-text-color);
+  font-size: 1.2em;
+  font-weight: 700;
+}
+
+.fc-say-positioned {
+  position: absolute;
+  left: var(--fc-say-x);
+  top: var(--fc-say-y);
+  transform: translate(-50%, -50%);
+  max-width: min(80%, 48rem);
+  text-align: center;
+}
+
+.fc-text-unit-pending {
+  visibility: hidden;
+}
+
+/* Finishing by input also finishes future CSS effects on the visual units. */
+.fc-text-complete .fc-text-unit {
+  animation: none;
+  transition: none;
+}
+
+.fc-text-accessible {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Per-box presentation: no dependence on message-layer identity or sibling count. */
+.fc-say-box-fit,
+.fc-say-box-main {
+  box-sizing: border-box;
+  color: var(--fc-say-box-color, var(--fc-say-text-color, #fff));
+  background: var(--fc-say-box-bg, rgb(12 16 28 / 88%));
+  border: var(--fc-say-box-border, 1px solid rgb(255 255 255 / 65%));
+  padding: var(--fc-say-box-padding, 1em);
+  line-height: 2;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.fc-say-box-fit {
+  display: inline-block;
+  max-width: min(92%, 48rem);
+}
+
+.fc-say-box-main {
+  display: block;
+  position: absolute;
+  left: 50%;
+  bottom: var(--fc-say-main-bottom, 4%);
+  transform: translateX(-50%);
+  width: var(--fc-say-main-width, 92%);
+  max-width: var(--fc-say-main-max-width, 60rem);
+  min-height: min(var(--fc-say-main-min-height, 7em), 90%);
+  max-height: 90%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* One image per box. Its layout remains independent of the background representation. */
+.fc-say-box-image-requested {
+  padding: var(--fc-say-image-padding, 2em 1.5em);
+}
+.fc-say-box-main.fc-say-box-image-requested {
+  aspect-ratio: var(--fc-say-image-aspect-ratio, auto);
+}
+.fc-say-box-image {
+  background-image: var(--fc-say-box-image);
+  background-size: 100% 100%;
+  background-repeat: no-repeat;
+  background-attachment: scroll;
+  background-origin: border-box;
+  border-color: transparent;
+  background-color: transparent;
+}
+
+/* A separate paint layer keeps border thickness independent of text padding. */
+.fc-say-box-nine-requested {
+  isolation: isolate;
+  position: relative;
+  max-height: 90%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.fc-say-box-main.fc-say-box-nine-requested,
+.fc-say-positioned.fc-say-box-nine-requested {
+  position: absolute;
+}
+.fc-say-box-nine {
+  background: transparent;
+  border-color: transparent;
+}
+.fc-say-box-nine::before {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  box-sizing: border-box;
+  left: var(--fc-say-nine-x, 0px);
+  top: var(--fc-say-nine-y, 0px);
+  width: var(--fc-say-nine-width);
+  height: var(--fc-say-nine-height);
+  border: 0 solid transparent;
+  border-image-source: var(--fc-say-nine-image);
+  border-image-slice: var(--fc-say-nine-slice) fill;
+  border-image-width: var(--fc-say-nine-widths);
+  border-image-repeat: stretch;
+  border-image-outset: 0;
+}
+
+/* Finite appearance effects: duration is shared with the renderer completion clock. */
+@keyframes fc-text-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.fc-text-effect-fade .fc-text-unit-visible {
+  animation-name: fc-text-fade-in;
+  animation-duration: var(--fc-text-effect-duration);
+  animation-timing-function: ease-out;
+  animation-delay: 0s;
+  animation-iteration-count: 1;
+  animation-fill-mode: both;
+}
+/* Completion wins over effect selectors and freezes a fully readable line. */
+.fc-text-complete .fc-text-unit {
+  animation: none;
+  transition: none;
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fc-text-effect-fade .fc-text-unit {
+    animation: none;
+    transition: none;
+    opacity: 1;
+  }
+}

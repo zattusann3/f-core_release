@@ -16,14 +16,14 @@ export function execute(context: PluginContext, args: PluginArgs): void {
 
     context.ui.dispatch({
       type: "ClearSubtree",
-      targetId: "fc-text-layer",
+      targetId: "fc-layer-message",
     });
 
     for (let i = 0; i < choices.length; i += 1) {
       const choice = choices[i];
       context.ui.dispatch({
         type: "AppendNode",
-        parentId: "fc-text-layer",
+        parentId: "fc-layer-message",
         nodeId: `fc-menu-${menuSeq}-${i + 1}`,
         tag: "button",
         text: choice.text,

@@ -14,7 +14,7 @@ use std::{
 };
 use tauri::{path::BaseDirectory, AppHandle, Emitter, Manager, Window};
 use tauri_plugin_dialog::DialogExt;
-use zip::{write::FileOptions, CompressionMethod, ZipWriter};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 const DEFAULT_SCENARIO_RESOURCE: &str = "assets/demo_scenario.md";
 const MAX_SLIDES: usize = 200;
@@ -138,11 +138,7 @@ fn resource_key_candidates(resource_key: &str) -> Vec<String> {
     if normalized.starts_with("public/assets/") {
         push_unique(normalized.clone());
         push_unique(normalized.trim_start_matches("public/").to_string());
-        push_unique(
-            normalized
-                .trim_start_matches("public/assets/")
-                .to_string(),
-        );
+        push_unique(normalized.trim_start_matches("public/assets/").to_string());
     } else if normalized.starts_with("assets/") {
         push_unique(format!("public/{normalized}"));
         push_unique(normalized.clone());
@@ -676,7 +672,7 @@ fn write_zip_entry<W: Write + Seek>(
     entry_path: &str,
     content: &str,
 ) -> Result<(), String> {
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .unix_permissions(0o644);
 
@@ -692,7 +688,7 @@ fn write_zip_entry_bytes<W: Write + Seek>(
     entry_path: &str,
     content: &[u8],
 ) -> Result<(), String> {
-    let options = FileOptions::default()
+    let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
         .unix_permissions(0o644);
 
@@ -1197,5 +1193,51 @@ mod tests {
             .expect("clock")
             .as_nanos();
         std::env::temp_dir().join(format!("{prefix}-{}-{nanos}.bin", std::process::id()))
+    }
+
+    #[test]
+    fn pptx_export_preserves_slide_text_and_embedded_media() {
+        use std::io::Read;
+
+        let path = unique_temp_path("fcore-pptx");
+        let image = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut media = HashMap::new();
+        media.insert(
+            "assets/bg.png".to_string(),
+            MediaAsset {
+                index: 1,
+                file_name: "image1.png".to_string(),
+                extension: "png".to_string(),
+                bytes: image.clone(),
+            },
+        );
+        write_pptx(
+            &path,
+            &[SlideData {
+                text: "東京都品川区 <test>".to_string(),
+                background: Some("assets/bg.png".to_string()),
+            }],
+            &media,
+        )
+        .expect("export pptx");
+        let bytes = fs::read(&path).expect("read pptx");
+        fs::remove_file(&path).expect("remove temp pptx");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).expect("valid ZIP");
+        let mut slide = String::new();
+        archive
+            .by_name("ppt/slides/slide1.xml")
+            .expect("slide")
+            .read_to_string(&mut slide)
+            .expect("read slide");
+        assert!(slide.contains("東京都品川区 &lt;test&gt;"));
+        let mut embedded = Vec::new();
+        archive
+            .by_name("ppt/media/image1.png")
+            .expect("image")
+            .read_to_end(&mut embedded)
+            .expect("read image");
+        assert_eq!(embedded, image);
+        assert!(archive.by_name("[Content_Types].xml").is_ok());
+        assert!(archive.by_name("ppt/slides/_rels/slide1.xml.rels").is_ok());
     }
 }

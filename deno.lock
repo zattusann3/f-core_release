@@ -18,9 +18,10 @@
   "workspace": {
     "packageJson": {
       "dependencies": [
-        "npm:@tauri-apps/api@2.0.0",
-        "npm:@tauri-apps/cli@2.0.0",
-        "npm:@tauri-apps/plugin-dialog@2.0.0",
+        "npm:@noble/ed25519@3.2.0",
+        "npm:@tauri-apps/api@2.12.5",
+        "npm:@tauri-apps/cli@2.12.6",
+        "npm:@tauri-apps/plugin-dialog@2.8.4",
         "npm:typescript@^5.6.0",
         "npm:vite@6"
       ]

@@ -1,0 +1,66 @@
+import type { PluginArgs, PluginContext } from "../types.ts";
+
+/**
+ * Command / コマンド: example
+ *
+ * Scenario / シナリオ:
+ * ```fcore:example
+ * {
+ *   "text": "hello"
+ * }
+ * ```
+ *
+ * Args / 引数:
+ * - text: string, required / 必須
+ *
+ * Renderer contract / Renderer 側の契約:
+ * - class / クラス: fc-example
+ * - css vars / CSS変数: --fc-example-value
+ *
+ * Security / セキュリティ:
+ * - Treat args as unknown and validate with local Type Guards before use.
+ *   args は unknown として扱い、使用前に独自の Type Guard で検証します。
+ * - Do not access DOM APIs such as window or document from the Worker.
+ *   Worker から window や document などの DOM API にアクセスしません。
+ * - Do not use setInterval/setTimeout for Worker-side state loops.
+ *   Worker 側の状態ループに setInterval/setTimeout を使いません。
+ *
+ * Flow / フロー:
+ * - Calls context.next(). / context.next() を呼びます。
+ * - Calls at most one of context.next(), context.jump(), or context.suspend().
+ *   context.next() / context.jump() / context.suspend() のうち最大1つだけ呼びます。
+ */
+interface ExampleArgs {
+  text: string;
+}
+
+export function execute(context: PluginContext, args: PluginArgs): void {
+  const parsed = parseArgs(args);
+
+  context.ui.dispatch({
+    type: "AppendNode",
+    parentId: "fc-layer-message",
+    nodeId: "fc-example",
+    tag: "span",
+    text: parsed.text,
+    className: "fc-example",
+  });
+  context.next();
+}
+
+function parseArgs(value: unknown): ExampleArgs {
+  if (!isRecord(value)) {
+    throw new Error("example.args must be an object");
+  }
+
+  const text = value["text"];
+  if (typeof text !== "string" || text.length === 0) {
+    throw new Error("example.text must be a non-empty string");
+  }
+
+  return { text };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}

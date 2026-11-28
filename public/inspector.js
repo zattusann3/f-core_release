@@ -25,9 +25,11 @@ document.getElementById("session-start")?.addEventListener("click", async () => 
   const result = await fetchJson("/api/session/start", { method: "POST" });
   renderJson(result);
   sendRenderCommands([
-    { type: "ClearSubtree", targetId: "fc-bg-layer" },
-    { type: "ClearSubtree", targetId: "fc-fg-layer" },
-    { type: "ClearSubtree", targetId: "fc-text-layer" },
+    { type: "ClearSubtree", targetId: "fc-layer-bg" },
+    { type: "ClearSubtree", targetId: "fc-layer-mid" },
+    { type: "ClearSubtree", targetId: "fc-layer-fg" },
+    { type: "ClearSubtree", targetId: "fc-layer-message" },
+    { type: "ClearSubtree", targetId: "fc-layer-system" },
   ]);
 });
 

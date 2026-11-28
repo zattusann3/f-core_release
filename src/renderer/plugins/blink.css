@@ -1,0 +1,38 @@
+.fc-blink-node {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  z-index: var(--fc-blink-z, 10);
+  filter: hue-rotate(var(--fc-blink-hue, 0deg));
+  transform-origin: center bottom;
+  transform: translate3d(calc(-50% + var(--fc-blink-x, 0px)), var(--fc-blink-y, 0px), 0)
+    scale(var(--fc-blink-scale, 1)) rotate(var(--fc-blink-rotate, 0deg));
+  transition:
+    transform var(--fc-blink-duration, 0ms) ease-out,
+    filter var(--fc-blink-duration, 0ms) ease-out;
+  pointer-events: none;
+}
+
+.fc-blink-anim {
+  opacity: 0;
+  animation: fc-blink-cycle 4.8s infinite;
+}
+
+@keyframes fc-blink-cycle {
+  0%,
+  88%,
+  92%,
+  100% {
+    opacity: 0;
+  }
+
+  89%,
+  91% {
+    opacity: 1;
+  }
+}

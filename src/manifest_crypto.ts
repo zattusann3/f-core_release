@@ -20,20 +20,38 @@ export async function verifyManifestSignature(
   signatureBase64: string,
   publicKeyRawBase64: string,
 ): Promise<boolean> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    base64ToArrayBuffer(publicKeyRawBase64),
-    { name: "Ed25519" },
-    false,
-    ["verify"],
+  return await verifyEd25519(
+    base64ToBytes(signatureBase64),
+    ENCODER.encode(canonicalizeManifest(manifest)),
+    base64ToBytes(publicKeyRawBase64),
   );
-  const payload = ENCODER.encode(canonicalizeManifest(manifest));
-  return await crypto.subtle.verify(
-    "Ed25519",
-    key,
-    base64ToArrayBuffer(signatureBase64),
-    payload,
-  );
+}
+
+/** Native first. Only unsupported algorithms select the bundled verifier; rejection never does. */
+export async function verifyEd25519(
+  signature: Uint8Array,
+  payload: Uint8Array,
+  publicKey: Uint8Array,
+  subtle: Pick<SubtleCrypto, "importKey" | "verify"> = crypto.subtle,
+): Promise<boolean> {
+  if (signature.length !== 64 || publicKey.length !== 32) return false;
+  try {
+    const key = await subtle.importKey("raw", ownedBuffer(publicKey), { name: "Ed25519" }, false, [
+      "verify",
+    ]);
+    return await subtle.verify("Ed25519", key, ownedBuffer(signature), ownedBuffer(payload));
+  } catch (error) {
+    if (!(error instanceof Error) || error.name !== "NotSupportedError") throw error;
+  }
+  // A fixed, lockfile-pinned local dependency: no runtime network, eval, or custom crypto.
+  const { verifyAsync } = await import("@noble/ed25519");
+  return await verifyAsync(signature, payload, publicKey, { zip215: false });
+}
+
+function ownedBuffer(bytes: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(bytes.length);
+  copy.set(bytes);
+  return copy.buffer;
 }
 
 export async function signManifest(

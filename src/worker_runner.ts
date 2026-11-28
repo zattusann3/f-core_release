@@ -26,9 +26,13 @@ type PluginFactory = () => Promise<unknown>;
 
 const WORKER_PLUGIN_FACTORIES: Readonly<Record<string, PluginFactory>> = Object.freeze({
   asset: () => import("./plugins/asset.ts"),
+  blink: () => import("./plugins/blink.ts"),
   choice: () => import("./plugins/choice.ts"),
+  clear: () => import("./plugins/clear.ts"),
   effect: () => import("./plugins/effect.ts"),
+  hide: () => import("./plugins/hide.ts"),
   menu: () => import("./plugins/menu.ts"),
+  overlay: () => import("./plugins/overlay.ts"),
   say: () => import("./plugins/say.ts"),
   set: () => import("./plugins/set.ts"),
 });

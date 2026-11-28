@@ -2,6 +2,7 @@ import { parseScenario } from "../src/parser.ts";
 import { type CommandIR, executeCommand } from "../src/runtime.ts";
 import { ScenarioSession } from "../src/session.ts";
 import { WorkerHost } from "../src/worker_host.ts";
+import ts from "npm:typescript";
 
 const HOST = "127.0.0.1";
 const PORT = 8000;
@@ -27,7 +28,7 @@ Welcome to ScenarioSession demo.
 
 {{# label: middle }}
 This is the second label.
-{{ @effect type="color" targetId="fc-text-layer" value="#ffee99" }}
+{{ @effect type="color" targetId="fc-layer-message" value="#ffee99" }}
 {{# choice}}
 - Finish -> end
 - Return -> start
@@ -76,11 +77,14 @@ Deno.serve({ hostname: HOST, port: PORT }, async (request) => {
   if (url.pathname === "/inspector.js") {
     return await serveFile(new URL("inspector.js", PUBLIC_DIR));
   }
-  if (url.pathname === "/renderer_app.js") {
-    return await serveFile(new URL("renderer_app.js", PUBLIC_DIR));
+  if (url.pathname === "/src/app.css") {
+    return await serveFile(new URL("app.css", SRC_DIR));
   }
-  if (url.pathname === "/src/renderer.ts") {
-    return await serveFile(new URL("renderer.ts", SRC_DIR));
+  if (url.pathname === "/src/renderer.css") {
+    return await serveFile(new URL("renderer.css", SRC_DIR));
+  }
+  if (url.pathname.startsWith("/src/")) {
+    return await serveSrcFile(url.pathname);
   }
   if (url.pathname.startsWith("/assets/")) {
     return await serveAsset(url.pathname);
@@ -239,12 +243,50 @@ async function serveFile(fileUrl: URL): Promise<Response> {
   }
 }
 
+async function serveSrcFile(pathname: string): Promise<Response> {
+  const relativePath = pathname.slice("/src/".length);
+  if (!isSafeStaticPath(relativePath)) {
+    return jsonResponse({ error: "not found" }, 404);
+  }
+
+  const fileUrl = new URL(relativePath, SRC_DIR);
+  if (pathname.endsWith(".ts")) {
+    return await serveTranspiledTypeScript(fileUrl);
+  }
+  return await serveFile(fileUrl);
+}
+
+async function serveTranspiledTypeScript(fileUrl: URL): Promise<Response> {
+  try {
+    const source = await Deno.readTextFile(fileUrl);
+    const result = ts.transpileModule(source, {
+      compilerOptions: {
+        module: ts.ModuleKind.ESNext,
+        target: ts.ScriptTarget.ES2022,
+        sourceMap: false,
+      },
+      fileName: fileUrl.pathname,
+    });
+    return new Response(result.outputText, {
+      status: 200,
+      headers: { "content-type": "application/javascript; charset=utf-8" },
+    });
+  } catch {
+    return jsonResponse({ error: "not found" }, 404);
+  }
+}
+
 async function serveAsset(pathname: string): Promise<Response> {
   const relativePath = pathname.slice("/assets/".length);
-  if (!/^[A-Za-z0-9._-]+$/.test(relativePath) || relativePath.includes("..")) {
+  if (!isSafeStaticPath(relativePath)) {
     return jsonResponse({ error: "not found" }, 404);
   }
   return await serveFile(new URL(relativePath, ASSETS_DIR));
+}
+
+function isSafeStaticPath(relativePath: string): boolean {
+  return /^(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/.test(relativePath) &&
+    !relativePath.split("/").includes("..");
 }
 
 function contentTypeFromPath(pathname: string): string {

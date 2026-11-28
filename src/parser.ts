@@ -1,4 +1,6 @@
 import type { CommandIR } from "./runtime.ts";
+import { type AuthoringCommand, parseAuthoringLine, parseRubyText } from "./parser/authoring.ts";
+import { validateTextSegments } from "./text_segments.ts";
 
 const LABEL_OPEN_RE = /^{{#\s*label:\s*([A-Za-z0-9_]+)\s*}}$/;
 const CHOICE_OPEN_RE = /^{{#\s*choice\s*}}$/;
@@ -8,6 +10,7 @@ const INLINE_COMMAND_RE = /^{{\s*@([A-Za-z0-9_]+)(?:\s+(.+?))?\s*}}$/;
 const JSON_BLOCK_OPEN_RE = /^```fcore:([A-Za-z0-9_]+)\s*$/;
 const JSON_BLOCK_CLOSE_RE = /^```\s*$/;
 const RELEASE_DIRECTIVE_RE = /^@release(?:\s+(.+))?$/;
+const AUTHORING_COMMAND_RE = /^(?:@(?:char|blink|hide|clear)(?:[ \t]|$)|@say\[)/;
 const MAX_RELEASE_ASSET_IDS = 32;
 const MAX_RELEASE_ARGS_BYTES = 4096;
 
@@ -79,14 +82,30 @@ export function parseScenario(markdown: string): Record<string, CommandIR[]> {
       continue;
     }
 
+    // Only opt in known commands at column zero; preserve other text and legacy directives.
+    if (AUTHORING_COMMAND_RE.test(line)) {
+      const node = parseAuthoringLine(line);
+      if (node === null || node.type === "text") {
+        throw new Error("parse error");
+      }
+      currentCommands.push(lowerAuthoringCommand(node));
+      continue;
+    }
+
     if (trimmed.startsWith("{{#") || trimmed.startsWith("{{")) {
       throw new Error("parse error");
     }
 
-    currentCommands.push({
-      op: "say",
-      args: { text: line },
-    });
+    const segments = parseRubyText(line);
+    if (segments.some((segment) => segment.ruby !== undefined)) {
+      const text = segments.map((segment) => segment.text).join("");
+      currentCommands.push({
+        op: "say",
+        args: { text, segments: validateTextSegments(segments, text) },
+      });
+    } else {
+      currentCommands.push({ op: "say", args: { text: line } });
+    }
   }
 
   if (currentLabel !== null) {
@@ -94,6 +113,54 @@ export function parseScenario(markdown: string): Record<string, CommandIR[]> {
   }
 
   return scenario;
+}
+
+function lowerAuthoringCommand(command: AuthoringCommand): CommandIR {
+  switch (command.type) {
+    case "clear":
+      return { op: "clear", args: { layer: command.layer } };
+    case "hide":
+      return { op: "hide", args: { characterId: command.characterId } };
+    case "overlay":
+      return {
+        op: "overlay",
+        args: {
+          characterId: command.characterId,
+          layer: command.layer,
+          parts: command.parts,
+        },
+      };
+    case "blink":
+      return {
+        op: "blink",
+        args: {
+          characterId: command.characterId,
+          part: command.part,
+          enabled: command.enabled,
+        },
+      };
+    case "say": {
+      const text = command.segments.map((segment) => segment.text).join("");
+      const segments = command.segments.some((segment) => segment.ruby !== undefined)
+        ? { segments: validateTextSegments(command.segments, text) }
+        : {};
+      return {
+        op: "say",
+        args: {
+          text,
+          style: command.style,
+          ...(command.box === undefined ? {} : { box: command.box }),
+          ...(command.boxBackground === undefined ? {} : { boxBackground: command.boxBackground }),
+          ...segments,
+          ...(command.position === undefined ? {} : { position: command.position }),
+          ...(command.intervalMs === undefined ? {} : { intervalMs: command.intervalMs }),
+          ...(command.effect === undefined
+            ? {}
+            : { effect: command.effect, effectDurationMs: command.effectDurationMs }),
+        },
+      };
+    }
+  }
 }
 
 function parseChoiceBlock(

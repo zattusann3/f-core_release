@@ -49,7 +49,7 @@ Deno.test("executeCommand: runs say plugin", async () => {
     assertEquals(result.renderCommands.length, 1);
     assertEquals(result.renderCommands[0], {
       type: "AppendNode",
-      parentId: "fc-text-layer",
+      parentId: "fc-layer-message",
       nodeId: "fc-say-1",
       tag: "span",
       text: "hello",
@@ -79,7 +79,7 @@ Deno.test("executeCommand: runs effect plugin and emits UpdateCSSVar", async () 
     const state = { vars: {} };
     const result = await executeCommand(state, {
       op: "effect",
-      args: { type: "shake", targetId: "fc-text-layer", value: 4 },
+      args: { type: "shake", targetId: "fc-layer-message", value: 4 },
     }, workerHost);
 
     assertEquals(result.requestedNext, true);
@@ -88,7 +88,7 @@ Deno.test("executeCommand: runs effect plugin and emits UpdateCSSVar", async () 
     assertEquals(result.renderCommands.length, 1);
     assertEquals(result.renderCommands[0], {
       type: "UpdateCSSVar",
-      targetId: "fc-text-layer",
+      targetId: "fc-layer-message",
       vars: {
         "--fc-shake-intensity": 4,
         "--fc-shake-play-state": "running",
@@ -108,18 +108,67 @@ Deno.test("executeCommand: runs asset plugin and emits layer image commands", as
     assertEquals(result.requestedNext, true);
     assertEquals(result.suspended, false);
     assertEquals(result.jumpTo, null);
+    assertEquals(result.vars.last_bg_asset, "sample.jpg");
+    assertEquals(result.vars.asset_bg_seq, 1);
     assertEquals(result.renderCommands.length, 2);
     assertEquals(result.renderCommands[0], {
       type: "ClearSubtree",
-      targetId: "fc-bg-layer",
+      targetId: "fc-layer-bg",
     });
     assertEquals(result.renderCommands[1], {
       type: "AppendNode",
-      parentId: "fc-bg-layer",
+      parentId: "fc-layer-bg",
       nodeId: "fc-bg-asset-1",
       tag: "img",
       src: "sample.jpg",
     });
+  });
+});
+
+Deno.test("executeCommand: asset plugin maps mid and fg layers separately", async () => {
+  await withWorkerHost(async (workerHost) => {
+    const state = { vars: {} };
+    const midResult = await executeCommand(state, {
+      op: "asset",
+      args: { type: "mid", src: "character.png" },
+    }, workerHost);
+
+    assertEquals(midResult.vars.last_mid_asset, "character.png");
+    assertEquals(midResult.vars.asset_mid_seq, 1);
+    assertEquals(midResult.renderCommands, [
+      {
+        type: "ClearSubtree",
+        targetId: "fc-layer-mid",
+      },
+      {
+        type: "AppendNode",
+        parentId: "fc-layer-mid",
+        nodeId: "fc-mid-asset-1",
+        tag: "img",
+        src: "character.png",
+      },
+    ]);
+
+    const fgResult = await executeCommand(state, {
+      op: "asset",
+      args: { type: "fg", src: "rain.png" },
+    }, workerHost);
+
+    assertEquals(fgResult.vars.last_fg_asset, "rain.png");
+    assertEquals(fgResult.vars.asset_fg_seq, 1);
+    assertEquals(fgResult.renderCommands, [
+      {
+        type: "ClearSubtree",
+        targetId: "fc-layer-fg",
+      },
+      {
+        type: "AppendNode",
+        parentId: "fc-layer-fg",
+        nodeId: "fc-fg-asset-1",
+        tag: "img",
+        src: "rain.png",
+      },
+    ]);
   });
 });
 
@@ -132,6 +181,66 @@ Deno.test("executeCommand: asset plugin rejects disallowed file extension", asyn
       Error,
       "operation rejected",
     );
+  });
+});
+
+Deno.test("executeCommand: runs overlay plugin and emits upsert commands", async () => {
+  await withWorkerHost(async (workerHost) => {
+    const state = { vars: {} };
+    const result = await executeCommand(state, {
+      op: "overlay",
+      args: {
+        characterId: "kuu",
+        parts: [{ part: "base", src: "base.png" }],
+      },
+    }, workerHost);
+
+    assertEquals(result.requestedNext, true);
+    assertEquals(result.suspended, false);
+    assertEquals(result.renderCommands, [
+      {
+        type: "UpsertNode",
+        parentId: "fc-layer-mid",
+        nodeId: "fc-char-kuu",
+        tag: "div",
+        className: "fc-character-box",
+        cssVars: {
+          "--fc-character-x": "0px",
+          "--fc-character-y": "0px",
+          "--fc-character-scale": 1,
+          "--fc-character-flip": 1,
+        },
+      },
+      {
+        type: "UpsertNode",
+        parentId: "fc-char-kuu",
+        nodeId: "fc-char-kuu-part-base",
+        tag: "img",
+        src: "base.png",
+        className: "fc-character-part fc-part-base",
+      },
+    ]);
+  });
+});
+
+Deno.test("executeCommand: runs blink plugin with character part schema", async () => {
+  await withWorkerHost(async (workerHost) => {
+    const state = { vars: {} };
+    const result = await executeCommand(state, {
+      op: "blink",
+      args: { characterId: "kuu", part: "eye", enabled: true },
+    }, workerHost);
+
+    assertEquals(result.requestedNext, true);
+    assertEquals(result.suspended, false);
+    assertEquals(result.renderCommands, [
+      {
+        type: "ToggleClass",
+        nodeId: "fc-char-kuu-part-eye",
+        className: "fc-blink-anim",
+        force: true,
+      },
+    ]);
   });
 });
 
@@ -153,11 +262,11 @@ Deno.test("executeCommand: runs menu plugin and suspends without input", async (
     assertEquals(result.renderCommands.length, 2);
     assertEquals(result.renderCommands[0], {
       type: "ClearSubtree",
-      targetId: "fc-text-layer",
+      targetId: "fc-layer-message",
     });
     assertEquals(result.renderCommands[1], {
       type: "AppendNode",
-      parentId: "fc-text-layer",
+      parentId: "fc-layer-message",
       nodeId: "fc-menu-1-1",
       tag: "button",
       text: "Go",

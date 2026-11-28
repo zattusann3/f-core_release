@@ -1,4 +1,8 @@
+import { assertNoTextEffectVariable } from "./text_reveal.ts";
+import { assertNoBackgroundUrlVariable, validateBackgroundNode } from "./say_background.ts";
 import type { PluginContext, RenderCommand, SafeCSSVarKey, VarsApi, VarValue } from "./types.ts";
+import { validateTextSegments } from "./text_segments.ts";
+import { validateRevealNode } from "./text_reveal.ts";
 
 export interface RuntimeState {
   vars: Record<string, VarValue>;
@@ -70,21 +74,27 @@ function assertValidRenderCommand(command: RenderCommand): void {
     throw new Error("invalid render command");
   }
 
-  if (command.type === "AppendNode") {
-    assertValidId(command.parentId);
+  if (command.type === "AppendNode" || command.type === "UpsertNode") {
+    assertValidNodeCommand(command);
+    return;
+  }
+
+  if (command.type === "RemoveNode") {
     assertValidId(command.nodeId);
-    assertValidTag(command.tag);
-    if (command.text !== undefined && typeof command.text !== "string") {
+    return;
+  }
+
+  if (command.type === "UpdateNodeSrc") {
+    assertValidId(command.nodeId);
+    assertValidAssetRef(command.src);
+    return;
+  }
+
+  if (command.type === "ToggleClass") {
+    assertValidId(command.nodeId);
+    assertValidClassToken(command.className);
+    if (typeof command.force !== "boolean") {
       throw new Error("invalid render command");
-    }
-    if (command.src !== undefined) {
-      assertValidAssetRef(command.src);
-    }
-    if (command.onClickInput !== undefined) {
-      assertValidOnClickInput(command.onClickInput);
-    }
-    if (command.cssVars !== undefined) {
-      assertValidCssVars(command.cssVars);
     }
     return;
   }
@@ -95,12 +105,47 @@ function assertValidRenderCommand(command: RenderCommand): void {
     return;
   }
 
+  if (command.type === "UpdateCSSVars") {
+    assertValidId(command.nodeId);
+    assertValidCssVars(command.cssVars);
+    return;
+  }
+
   if (command.type === "ClearSubtree") {
     assertValidId(command.targetId);
     return;
   }
 
   throw new Error("invalid render command");
+}
+
+function assertValidNodeCommand(
+  command: Extract<RenderCommand, { type: "AppendNode" | "UpsertNode" }>,
+): void {
+  assertValidId(command.parentId);
+  assertValidId(command.nodeId);
+  assertValidTag(command.tag);
+  if (command.textReveal !== undefined) validateRevealNode(command);
+  if (command.boxBackground !== undefined) validateBackgroundNode(command);
+  if (command.text !== undefined && typeof command.text !== "string") {
+    throw new Error("invalid render command");
+  }
+  if (command.textSegments !== undefined) {
+    if (command.tag !== "span" && command.tag !== "p") throw new Error("invalid render command");
+    validateTextSegments(command.textSegments, command.text);
+  }
+  if (command.src !== undefined) {
+    assertValidAssetRef(command.src);
+  }
+  if (command.className !== undefined) {
+    assertValidClassName(command.className);
+  }
+  if (command.onClickInput !== undefined) {
+    assertValidOnClickInput(command.onClickInput);
+  }
+  if (command.cssVars !== undefined) {
+    assertValidCssVars(command.cssVars);
+  }
 }
 
 function assertValidId(id: string): void {
@@ -115,6 +160,28 @@ function assertValidTag(tag: string): void {
   }
 }
 
+function assertValidClassName(className: string): void {
+  if (typeof className !== "string" || className.length === 0 || className.length > 256) {
+    throw new Error("invalid render command");
+  }
+
+  const tokens = className.split(/\s+/);
+  if (tokens.length === 0) {
+    throw new Error("invalid render command");
+  }
+  for (const token of tokens) {
+    if (!/^fc-[A-Za-z0-9_-]{1,64}$/.test(token)) {
+      throw new Error("invalid render command");
+    }
+  }
+}
+
+function assertValidClassToken(className: string): void {
+  if (typeof className !== "string" || !/^fc-[A-Za-z0-9_-]{1,64}$/.test(className)) {
+    throw new Error("invalid render command");
+  }
+}
+
 function assertValidOnClickInput(value: string | number): void {
   if (!(typeof value === "string" || typeof value === "number")) {
     throw new Error("invalid render command");
@@ -122,6 +189,8 @@ function assertValidOnClickInput(value: string | number): void {
 }
 
 function assertValidCssVars(vars: Record<SafeCSSVarKey, string | number>): void {
+  assertNoBackgroundUrlVariable(vars);
+  assertNoTextEffectVariable(vars);
   if (typeof vars !== "object" || vars === null || Array.isArray(vars)) {
     throw new Error("invalid render command");
   }
@@ -137,10 +206,17 @@ function assertValidCssVars(vars: Record<SafeCSSVarKey, string | number>): void 
 }
 
 function assertValidAssetRef(src: string): void {
-  if (typeof src !== "string" || src.length === 0 || src.length > 256) {
+  if (typeof src !== "string" || src.length === 0 || src.length > 256 || src.trim() !== src) {
     throw new Error("invalid render command");
   }
-  if (src.includes("..") || src.includes("\\") || /[\u0000-\u001F]/.test(src)) {
+  if (
+    src.includes("..") ||
+    src.includes("\\") ||
+    src.startsWith("//") ||
+    /^[A-Za-z][A-Za-z0-9+\-.]*:/.test(src) ||
+    /[\u0000-\u001F]/.test(src) ||
+    !/^[A-Za-z0-9._/-]+$/.test(src)
+  ) {
     throw new Error("invalid render command");
   }
 }

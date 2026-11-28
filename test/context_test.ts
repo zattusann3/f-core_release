@@ -15,6 +15,7 @@ Deno.test("createPluginContext: exposes only vars/jump/next/suspend", () => {
     parentId: "fc_text_layer",
     nodeId: "line_1",
     tag: "span",
+    className: "fc-line",
     text: "hello",
   });
   context.next();
@@ -84,4 +85,75 @@ Deno.test("createPluginContext: rejects invalid render commands", () => {
     Error,
     "invalid render command",
   );
+
+  assertThrows(
+    () =>
+      context.ui.dispatch({
+        type: "AppendNode",
+        parentId: "fc_text_layer",
+        nodeId: "line_1",
+        tag: "span",
+        className: "evil-class",
+      }),
+    Error,
+    "invalid render command",
+  );
+});
+
+Deno.test("createPluginContext: accepts UpdateCSSVars render command", () => {
+  const state = { vars: {}, renderCommands: [] };
+  const flow = { jumpTo: null as string | null, requestedNext: false, suspended: false };
+  const context = createPluginContext(state, flow);
+
+  context.ui.dispatch({
+    type: "UpdateCSSVars",
+    nodeId: "fc-blink-base",
+    cssVars: {
+      "--fc-blink-x": "10px",
+      "--fc-blink-scale": 1.2,
+    },
+  });
+
+  assertEquals(state.renderCommands, [
+    {
+      type: "UpdateCSSVars",
+      nodeId: "fc-blink-base",
+      cssVars: {
+        "--fc-blink-x": "10px",
+        "--fc-blink-scale": 1.2,
+      },
+    },
+  ]);
+});
+
+Deno.test("createPluginContext: accepts node update render commands", () => {
+  const state = { vars: {}, renderCommands: [] };
+  const flow = { jumpTo: null as string | null, requestedNext: false, suspended: false };
+  const context = createPluginContext(state, flow);
+
+  context.ui.dispatch({
+    type: "UpsertNode",
+    parentId: "fc-layer-mid",
+    nodeId: "fc-char-kuu-part-eye",
+    tag: "img",
+    src: "characters/Kuu/eye.png",
+    className: "fc-character-part fc-part-eye",
+  });
+  context.ui.dispatch({
+    type: "UpdateNodeSrc",
+    nodeId: "fc-char-kuu-part-eye",
+    src: "characters/Kuu/eye_smile.png",
+  });
+  context.ui.dispatch({
+    type: "ToggleClass",
+    nodeId: "fc-char-kuu-part-eye",
+    className: "fc-blink-anim",
+    force: true,
+  });
+  context.ui.dispatch({
+    type: "RemoveNode",
+    nodeId: "fc-char-kuu-part-eye",
+  });
+
+  assertEquals(state.renderCommands.length, 4);
 });

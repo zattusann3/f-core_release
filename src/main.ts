@@ -1,19 +1,31 @@
+import {
+  checkStartupSignature,
+  startupFailureMessage,
+  startupStage,
+} from "./host/startup_check.ts";
+import { InputEpoch } from "./input_epoch.ts";
+import { SessionActions } from "./host/session_actions.ts";
+import { actionMessage, SystemMenuController } from "./host/system_menu.ts";
+import { hostConfig } from "./host/config.ts";
+import { mountSystemMenu } from "./host/system_menu_view.ts";
+import { BoxBackgroundAssets } from "./assets/box_backgrounds.ts";
+import { decodeBoxImage } from "./renderer/box_background.ts";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { StandardAudioAdapter } from "./audio/standardAdapter.ts";
 import FCoreWorker from "./worker_runner.ts?worker";
-import {
-  AssetManager,
-  type AssetKind,
-} from "./assets/asset_manager.ts";
+import { type AssetKind, AssetManager } from "./assets/asset_manager.ts";
 import { loadBundledPluginSource } from "./browser_plugin_sources.ts";
 import { parseScenario } from "./parser.ts";
 import type { CommandIR } from "./runtime.ts";
 import { ScenarioSession } from "./session.ts";
+import { restoreSayCommand } from "./say_restore.ts";
+import { AdvanceGate, isViewId } from "./advance_protocol.ts";
+import { withoutTextReveal } from "./text_reveal.ts";
 import { getStorage } from "./storage/index.ts";
 import { isStorageError } from "./storage/errors.ts";
 import { WorkerHost } from "./worker_host.ts";
-import type { RenderCommand, VarValue } from "./types.ts";
+import type { OpaqueCommandEnvelope, RenderCommand, VarValue } from "./types.ts";
 
 interface ScenarioChangedPayload {
   path?: unknown;
@@ -35,13 +47,74 @@ const session = new ScenarioSession(workerHost, {
   onReleaseAssets: (ids) => {
     handleReleaseAssets(ids);
   },
+  onSystemCommand: (envelope) => {
+    queueSystemCommandEnvelope(envelope);
+  },
 });
 const assetOwners = new Map<string, Set<string>>();
+const boxBackgroundAssets = new BoxBackgroundAssets(
+  async (id) => {
+    const handle = await assetManager.ensure(id, { kind: "generic", priority: "high" });
+    const dimensions = await decodeBoxImage(handle.objectUrl);
+    return { url: handle.objectUrl, ...dimensions };
+  },
+  () => syncProtectedAssets(),
+  (id) => console.warn("[f-core] box background unavailable; using CSS frame", { assetId: id }),
+);
+const assetIdByOwner = new Map<string, string>();
+const renderNodeParents = new Map<string, string>();
 const activeAudioByChannel = new Map<string, string>();
+const pendingSystemEnvelopes: OpaqueCommandEnvelope[] = [];
+const pendingWaitCompletions = new Set<string>();
 let cachedMarkdown: string | null = null;
 let scenarioChangeUnlisten: (() => void) | null = null;
 let sessionStarted = false;
 let advancing = false;
+let changingSession = false;
+let renderBatch = 0;
+const advanceGate = new AdvanceGate();
+const idleWaiters: (() => void)[] = [];
+const inputEpoch = new InputEpoch();
+let menuOpen = false;
+
+function finishAdvance(): void {
+  advancing = false;
+  for (const resolve of idleWaiters.splice(0)) resolve();
+}
+
+async function changeSession(action: () => Promise<void>): Promise<void> {
+  if (changingSession) return;
+  changingSession = true;
+  advanceGate.reset();
+  renderBatch++;
+  rendererFrame.contentWindow?.postMessage({ type: "fcore.resetView" }, "*");
+  try {
+    if (advancing) await new Promise<void>((resolve) => idleWaiters.push(resolve));
+    pendingWaitCompletions.clear();
+    pendingSystemEnvelopes.length = 0;
+    await action();
+  } finally {
+    // A failed load/reload must leave the current session operable, in complete-text mode.
+    if (advanceGate.viewId === null && sessionStarted) {
+      const commands = [
+        ...buildRenderSyncCommands(session.runtimeState.vars),
+        ...(session.getSuspendedRenderCommands() ?? []),
+      ];
+      try {
+        await sendRenderCommands(
+          rendererFrame,
+          withoutTextReveal(commands),
+          buildCurrentWaitEnvelope(),
+        );
+      } catch (error) {
+        renderOperationRejected("renderer-resync", error);
+      }
+    }
+    changingSession = false;
+    for (const resolve of idleWaiters.splice(0)) resolve();
+    await drainPendingWaitCompletions();
+  }
+}
 const MAX_AUTO_FORWARD_STEPS = 4096;
 const ACTIVE_SCENARIO_FILE_NAME = "demo_scenario.md";
 const DEFAULT_SAVE_SLOT = 1;
@@ -50,19 +123,91 @@ const IS_PROD_BUILD = import.meta.env.PROD;
 const SHOW_VERBOSE_ERRORS = import.meta.env.DEV;
 const startupDiagnostics: string[] = [];
 
-const jsonViewer = document.getElementById("json-viewer");
-const saveDataInput = document.getElementById("save-data");
-const rendererFrame = document.getElementById("renderer-frame");
+const maybeJsonViewer = document.getElementById("json-viewer");
+const maybeSaveDataInput = document.getElementById("save-data");
+const maybeRendererFrame = document.getElementById("renderer-frame");
 const exportPptxButton = document.getElementById("export-pptx");
 
 if (
-  !(jsonViewer instanceof HTMLPreElement) ||
-  !(saveDataInput instanceof HTMLTextAreaElement) ||
-  !(rendererFrame instanceof HTMLIFrameElement)
+  !(maybeJsonViewer instanceof HTMLPreElement) ||
+  !(maybeSaveDataInput instanceof HTMLTextAreaElement) ||
+  !(maybeRendererFrame instanceof HTMLIFrameElement)
 ) {
   throw new Error("operation rejected");
 }
+const jsonViewer = maybeJsonViewer;
+const saveDataInput = maybeSaveDataInput;
+const rendererFrame = maybeRendererFrame;
 const rendererReady = createRendererReadyLatch(rendererFrame);
+const sessionActions = new SessionActions({
+  ready: () => !advancing && !changingSession,
+  started: () => sessionStarted,
+  save: saveCurrentSession,
+  load: loadCurrentSession,
+  notFound: (error) => isStorageError(error) && error.code === "ERR_STORAGE_NOT_FOUND",
+});
+function progressionBlocked(): boolean {
+  return menuOpen || sessionActions.busy;
+}
+function syncInputState(): void {
+  inputEpoch.setBlocked(progressionBlocked());
+  rendererFrame.contentWindow?.postMessage(inputEpoch.message(), "*");
+}
+async function waitUntilIdle(): Promise<void> {
+  while (advancing || changingSession) {
+    await new Promise<void>((resolve) => idleWaiters.push(resolve));
+  }
+}
+sessionActions.subscribe(() => {
+  syncInputState();
+  if (!progressionBlocked()) void drainPendingWaitCompletions();
+});
+const menuController = new SystemMenuController(sessionActions, {
+  idle: waitUntilIdle,
+  block: (value) => {
+    menuOpen = value;
+    syncInputState();
+    if (!progressionBlocked()) void drainPendingWaitCompletions();
+  },
+});
+const disposeSystemMenu = mountSystemMenu(menuController, hostConfig.systemMenu, rendererFrame);
+window.addEventListener("pagehide", () => disposeSystemMenu(), { once: true });
+
+rendererFrame.addEventListener("load", () => {
+  syncInputState();
+  if (sessionActions.busy) {
+    void waitForSessionAction().then(() => restoreRendererView());
+    return;
+  }
+  void restoreRendererView();
+});
+async function waitForSessionAction(): Promise<void> {
+  if (!sessionActions.busy) return;
+  await new Promise<void>((resolve) => {
+    const unsubscribe = sessionActions.subscribe(() => {
+      if (!sessionActions.busy) {
+        unsubscribe();
+        resolve();
+      }
+    });
+  });
+}
+async function restoreRendererView(): Promise<void> {
+  advanceGate.reset();
+  renderBatch++;
+  await changeSession(async () => {
+    if (!sessionStarted) return;
+    const commands = [
+      ...buildRenderSyncCommands(session.runtimeState.vars),
+      ...(session.getSuspendedRenderCommands() ?? []),
+    ];
+    await sendRenderCommands(
+      rendererFrame,
+      withoutTextReveal(commands),
+      buildCurrentWaitEnvelope(),
+    );
+  }).catch((error) => renderOperationRejected("renderer-reload", error));
+}
 
 if (IS_PROD_BUILD) {
   document.body.classList.add("prod-mode");
@@ -74,7 +219,6 @@ if (exportPptxButton instanceof HTMLElement && !isTauriRuntime()) {
 
 setupGlobalErrorBoundary();
 void setupScenarioChangeListener();
-setupContextMenuSignal();
 setupStartOverlay();
 
 (window as any).testAudio = {
@@ -85,25 +229,58 @@ setupStartOverlay();
 
 window.addEventListener("message", async (event) => {
   const messageType = readMessageType(event.data);
-  console.debug("[main] received message:", event.data, "origin:", event.origin, "type:", messageType);
+  console.debug(
+    "[main] received message:",
+    event.data,
+    "origin:",
+    event.origin,
+    "type:",
+    messageType,
+  );
   if (!isTrustedRendererEvent(event, rendererFrame, messageType)) return;
+  if (messageType === "RendererReady") {
+    syncInputState();
+    return;
+  }
   if (isToggleSystemMenuSignal(event.data)) {
-    window.dispatchEvent(new CustomEvent("fcore:toggle-system-menu"));
+    window.dispatchEvent(
+      new CustomEvent("fcore:toggle-system-menu", { detail: event.data.source }),
+    );
+    return;
+  }
+  if (messageType === "fcore.advanceResult") {
+    advanceGate.accept(event.data);
     return;
   }
   if (isStepSignal(event.data)) {
+    if (
+      !inputEpoch.accepts(event.data) || event.data?.viewId !== advanceGate.viewId ||
+      advanceGate.viewId === null
+    ) return;
     await requestStepAdvance();
+    return;
+  }
+  if (isWaitCompleteSignal(event.data)) {
+    await handleWaitCompletion(readWaitRequestId(event.data));
+    return;
+  }
+  if (isWaitErrorSignal(event.data)) {
+    console.warn("[f-core] renderer wait error", event.data);
+    await handleWaitCompletion(readWaitRequestId(event.data));
     return;
   }
 
   const inputValue = parseInputValue(event.data);
   if (inputValue === undefined) return;
-  if (advancing) return;
+  if (advancing || changingSession || progressionBlocked() || !inputEpoch.accepts(event.data)) {
+    return;
+  }
   advancing = true;
 
   try {
     resumeSession(inputValue);
     const renderCommands = await stepUntilRenderable();
+    if (changingSession) return;
     const output = {
       input: inputValue,
       done: renderCommands === null,
@@ -116,13 +293,15 @@ window.addEventListener("message", async (event) => {
   } catch {
     renderJson(jsonViewer, { error: "operation rejected" });
   } finally {
-    advancing = false;
+    finishAdvance();
+    await drainPendingWaitCompletions();
   }
 });
 
 document.getElementById("session-start")?.addEventListener("click", () => {
   void (async () => {
     try {
+      if (progressionBlocked() || advancing || changingSession) return;
       clearStartupDiagnostics();
       await audioAdapter.unlock();
       await startSessionFromStart();
@@ -137,70 +316,52 @@ document.getElementById("session-step")?.addEventListener("click", async () => {
 });
 
 document.getElementById("session-save")?.addEventListener("click", () => {
-  void (async () => {
-    try {
-      const saveData = session.exportSaveData();
-      await getStorage().save(DEFAULT_SAVE_SLOT, saveData);
-      saveDataInput.value = saveData;
-      renderJson(jsonViewer, {
-        saved: true,
-        slotId: DEFAULT_SAVE_SLOT,
-      });
-    } catch (error) {
-      if (isStorageError(error)) {
-        console.error("[Storage] save failed:", { code: error.code, error });
-        renderJson(jsonViewer, {
-          error: "保存に失敗しました",
-          code: error.code,
-        });
-        return;
-      }
-      console.error("[Storage] save failed:", error);
-      renderJson(jsonViewer, { error: "保存に失敗しました" });
-    }
-  })();
+  void sessionActions.save().then((result) =>
+    renderJson(jsonViewer, { message: actionMessage("save", result) })
+  );
+});
+document.getElementById("session-load")?.addEventListener("click", () => {
+  void sessionActions.load().then((result) =>
+    renderJson(jsonViewer, { message: actionMessage("load", result) })
+  );
 });
 
-document.getElementById("session-load")?.addEventListener("click", () => {
-  void (async () => {
-    try {
-      await audioAdapter.unlock();
-      const saveData = await getStorage().load(DEFAULT_SAVE_SLOT);
-      saveDataInput.value = saveData;
-      await ensureSessionInitializedForLoad();
-      session.importSaveData(saveData);
-      sessionStarted = true;
-      const syncCommands = buildRenderSyncCommands(session.runtimeState.vars);
-      const suspendedCommands = session.getSuspendedRenderCommands();
-      const restoreCommands = suspendedCommands === null
-        ? syncCommands
-        : [...syncCommands, ...suspendedCommands];
-      resetActiveAssetsProtection();
-      await sendRenderCommands(rendererFrame, restoreCommands);
-      renderJson(jsonViewer, {
-        loaded: true,
-        slotId: DEFAULT_SAVE_SLOT,
-        currentLabel: session.currentLabel,
-        currentIndex: session.currentIndex,
-        suspendedRestored: suspendedCommands !== null,
-        renderCommands: restoreCommands,
-      });
-    } catch (error) {
-      if (isStorageError(error)) {
-        console.error("[Storage] load failed:", { code: error.code, error });
-        renderJson(jsonViewer, {
-          error: error.code === "ERR_STORAGE_NOT_FOUND"
-            ? "セーブデータが見つかりません"
-            : "読み込みに失敗しました",
-          code: error.code,
-        });
-        return;
-      }
-      console.error("[Storage] load failed:", error);
-      renderJson(jsonViewer, { error: "読み込みに失敗しました" });
-    }
-  })();
-});
+async function saveCurrentSession(): Promise<void> {
+  const saveData = session.exportSaveData();
+  await getStorage().save(DEFAULT_SAVE_SLOT, saveData);
+  saveDataInput.value = saveData;
+}
+async function loadCurrentSession(): Promise<void> {
+  await changeSession(async () => {
+    await audioAdapter.unlock();
+    const saveData = await getStorage().load(DEFAULT_SAVE_SLOT);
+    saveDataInput.value = saveData;
+    await ensureSessionInitializedForLoad();
+    session.importSaveData(saveData);
+    sessionStarted = true;
+    document.getElementById("fc-start-overlay")?.remove();
+    const syncCommands = buildRenderSyncCommands(session.runtimeState.vars);
+    const suspendedCommands = session.getSuspendedRenderCommands();
+    const restoreCommands = suspendedCommands === null
+      ? syncCommands
+      : [...syncCommands, ...suspendedCommands];
+    const restoreEnvelopes = buildCurrentWaitEnvelope();
+    resetActiveAssetsProtection();
+    await sendRenderCommands(
+      rendererFrame,
+      withoutTextReveal(restoreCommands),
+      restoreEnvelopes,
+    );
+    renderJson(jsonViewer, {
+      loaded: true,
+      slotId: DEFAULT_SAVE_SLOT,
+      currentLabel: session.currentLabel,
+      currentIndex: session.currentIndex,
+      suspendedRestored: suspendedCommands !== null,
+      renderCommands: restoreCommands,
+    });
+  });
+}
 
 document.getElementById("export-pptx")?.addEventListener("click", () => {
   void (async () => {
@@ -248,6 +409,7 @@ async function setupScenarioChangeListener(): Promise<void> {
 async function reloadScenarioAfterChange(
   payload: ScenarioChangedPayload,
 ): Promise<void> {
+  if (progressionBlocked()) return;
   const changedFileName = normalizeChangedPath(payload.path);
   console.log("[HMR] Normalized file name:", changedFileName);
   if (changedFileName !== ACTIVE_SCENARIO_FILE_NAME) {
@@ -255,27 +417,29 @@ async function reloadScenarioAfterChange(
     return;
   }
 
-  cachedMarkdown = null;
   try {
-    clearStartupDiagnostics();
-    const markdown = await ensureScenarioMarkdown();
-    const scenario = parseScenario(markdown);
-    const nextStartLabel = chooseReloadStartLabel(scenario);
-    console.log("[HMR] Reloading scenario and updating renderer...");
-    const renderCommands = await restartScenario(scenario, nextStartLabel);
-    const output = {
-      scenarioChanged: true,
-      path: normalizeChangedPath(payload.path),
-      reloaded: true,
-      done: renderCommands === null,
-      renderCommands: renderCommands ?? [],
-      currentLabel: session.currentLabel,
-      currentIndex: session.currentIndex,
-      labels: Object.keys(scenario),
-    };
-    console.log("[HMR] Sending render commands after reload...");
-    renderJson(jsonViewer, output);
-    await sendRenderCommands(rendererFrame, output.renderCommands);
+    await changeSession(async () => {
+      cachedMarkdown = null;
+      clearStartupDiagnostics();
+      const markdown = await ensureScenarioMarkdown();
+      const scenario = parseScenario(markdown);
+      const nextStartLabel = chooseReloadStartLabel(scenario);
+      console.log("[HMR] Reloading scenario and updating renderer...");
+      const renderCommands = await restartScenario(scenario, nextStartLabel);
+      const output = {
+        scenarioChanged: true,
+        path: normalizeChangedPath(payload.path),
+        reloaded: true,
+        done: renderCommands === null,
+        renderCommands: renderCommands ?? [],
+        currentLabel: session.currentLabel,
+        currentIndex: session.currentIndex,
+        labels: Object.keys(scenario),
+      };
+      console.log("[HMR] Sending render commands after reload...");
+      renderJson(jsonViewer, output);
+      await sendRenderCommands(rendererFrame, output.renderCommands);
+    });
   } catch (error) {
     renderOperationRejected("scenario-reload", error, { scenarioChanged: true });
   }
@@ -344,26 +508,34 @@ async function restartScenario(
 }
 
 async function startSessionFromStart(): Promise<void> {
-  const markdown = await ensureScenarioMarkdown();
-  const scenario = parseScenario(markdown);
-  const firstStepCommands = await restartScenario(scenario, "start");
+  if (progressionBlocked() || advancing || changingSession) return;
+  await checkStartupSignature();
+  await changeSession(async () => {
+    const markdown = await startupStage("SCENARIO_LOAD_FAILED", () => ensureScenarioMarkdown());
+    const scenario = await startupStage("SCENARIO_PARSE_FAILED", () => parseScenario(markdown));
+    const firstStepCommands = await startupStage(
+      "PLAYBACK_START_FAILED",
+      () => restartScenario(scenario, "start"),
+    );
 
-  const payload = {
-    started: true,
-    done: firstStepCommands === null,
-    renderCommands: firstStepCommands ?? [],
-    currentLabel: session.currentLabel,
-    currentIndex: session.currentIndex,
-    labels: Object.keys(scenario),
-  };
-  renderJson(jsonViewer, payload);
-  await sendRenderCommands(rendererFrame, payload.renderCommands);
+    const payload = {
+      started: true,
+      done: firstStepCommands === null,
+      renderCommands: firstStepCommands ?? [],
+      currentLabel: session.currentLabel,
+      currentIndex: session.currentIndex,
+      labels: Object.keys(scenario),
+    };
+    renderJson(jsonViewer, payload);
+    await startupStage(
+      "DISPLAY_START_FAILED",
+      () => sendRenderCommands(rendererFrame, payload.renderCommands),
+    );
+  });
 }
 
 function pushStartupDiagnostic(label: string, detail: unknown): void {
-  const rendered = typeof detail === "string"
-    ? detail
-    : safeSerialize(detail);
+  const rendered = typeof detail === "string" ? detail : safeSerialize(detail);
   startupDiagnostics.push(`${label}: ${rendered}`);
 }
 
@@ -408,9 +580,12 @@ function renderOperationRejected(
 function clearRendererCommands(): RenderCommand[] {
   resetActiveAssetsProtection();
   return [
-    { type: "ClearSubtree", targetId: "fc-bg-layer" },
-    { type: "ClearSubtree", targetId: "fc-fg-layer" },
-    { type: "ClearSubtree", targetId: "fc-text-layer" },
+    { type: "ClearSubtree", targetId: "fc-layer-bg" },
+    { type: "ClearSubtree", targetId: "fc-layer-mid" },
+    { type: "ClearSubtree", targetId: "fc-layer-fg" },
+    { type: "ClearSubtree", targetId: "fc-layer-message" },
+    { type: "ClearSubtree", targetId: "fc-layer-system" },
+    ...session.getMessageStyleRenderCommands(),
   ];
 }
 
@@ -435,6 +610,10 @@ async function stepUntilRenderable(): Promise<RenderCommand[] | null> {
       accumulatedCommands.push(...stepCommands);
     }
 
+    if (session.status === "waiting") {
+      return accumulatedCommands;
+    }
+
     if (hasBlockingRenderCommands(stepCommands)) {
       return accumulatedCommands;
     }
@@ -451,7 +630,7 @@ function hasBlockingRenderCommands(commands: ReadonlyArray<RenderCommand>): bool
     if (command.type !== "AppendNode") {
       return false;
     }
-    if (command.parentId !== "fc-text-layer" && command.parentId !== "fc-menu-layer") {
+    if (command.parentId !== "fc-layer-message" && command.parentId !== "fc-menu-layer") {
       return false;
     }
     return command.tag === "span" || command.tag === "button" || command.tag === "p";
@@ -461,14 +640,34 @@ function hasBlockingRenderCommands(commands: ReadonlyArray<RenderCommand>): bool
 async function sendRenderCommands(
   frame: HTMLIFrameElement,
   renderCommands: ReadonlyArray<RenderCommand>,
+  systemEnvelopes: ReadonlyArray<OpaqueCommandEnvelope> = [],
 ): Promise<void> {
+  const ticket = ++renderBatch;
+  const viewId = advanceGate.beginView();
   await rendererReady.promise;
-  const prepared = await prepareRenderCommands(renderCommands);
-  frame.contentWindow?.postMessage(
-    { type: "fcore.renderCommands", renderCommands: prepared },
-    "*",
-  );
-  syncProtectedAssets();
+  if (ticket !== renderBatch) return;
+  const backgrounds = await boxBackgroundAssets.prepare(renderCommands);
+  try {
+    if (ticket !== renderBatch) return;
+    const prepared = await prepareRenderCommands(backgrounds.commands);
+    if (ticket !== renderBatch || !frame.contentWindow) return;
+    const envelopes = [...drainSystemCommandEnvelopes(), ...systemEnvelopes];
+    syncInputState();
+    frame.contentWindow?.postMessage(
+      {
+        type: "fcore.renderCommands",
+        viewId,
+        renderCommands: prepared,
+        systemEnvelopes: envelopes,
+      },
+      "*",
+    );
+    backgrounds.commit();
+    advanceGate.commitView(viewId);
+    syncProtectedAssets();
+  } finally {
+    backgrounds.discard();
+  }
 }
 
 function renderJson(target: HTMLPreElement, data: unknown): void {
@@ -481,24 +680,30 @@ function setupStartOverlay(): void {
   overlay.textContent = "Please click to start";
   overlay.setAttribute("role", "button");
   overlay.tabIndex = 0;
-  Object.assign(overlay.style, {
-    position: "fixed",
-    inset: "0",
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    background: "rgba(0, 0, 0, 0.94)",
-    color: "#ffffff",
-    fontSize: "24px",
-    letterSpacing: "0.06em",
-    cursor: "pointer",
-    zIndex: "2147483647",
-    userSelect: "none",
-  } satisfies Partial<CSSStyleDeclaration>);
+  Object.assign(
+    overlay.style,
+    {
+      position: "fixed",
+      inset: "0",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      background: "rgba(0, 0, 0, 0.94)",
+      color: "#ffffff",
+      fontSize: "24px",
+      letterSpacing: "0.06em",
+      cursor: "pointer",
+      zIndex: "2147483645",
+      userSelect: "none",
+    } satisfies Partial<CSSStyleDeclaration>,
+  );
 
+  let overlayStarting = false;
   const startFromOverlay = async () => {
-    if (advancing || sessionStarted) return;
-    advancing = true;
+    if (advancing || changingSession || progressionBlocked() || sessionStarted || overlayStarting) {
+      return;
+    }
+    overlayStarting = true;
     try {
       clearStartupDiagnostics();
       await audioAdapter.unlock();
@@ -506,9 +711,11 @@ function setupStartOverlay(): void {
       overlay.remove();
     } catch (error) {
       renderOperationRejected("start-overlay", error);
-      overlay.textContent = "Failed to start. Click to retry.";
+      overlay.textContent = startupFailureMessage(error);
+      overlay.setAttribute("role", "alert");
     } finally {
-      advancing = false;
+      overlayStarting = false;
+      await drainPendingWaitCompletions();
     }
   };
 
@@ -522,13 +729,6 @@ function setupStartOverlay(): void {
     }
   });
   document.body.appendChild(overlay);
-}
-
-function setupContextMenuSignal(): void {
-  window.addEventListener("contextmenu", (event) => {
-    event.preventDefault();
-    window.dispatchEvent(new CustomEvent("fcore:toggle-system-menu"));
-  });
 }
 
 function setupGlobalErrorBoundary(): void {
@@ -580,13 +780,11 @@ function showFatalErrorOverlay(payload: {
   column: number | null;
 }): void {
   const text = formatFatalError(payload);
-  const details = SHOW_VERBOSE_ERRORS
-    ? text
-    : [
-      `Error: ${payload.message}`,
-      "",
-      "A runtime error occurred. Please copy this message and report it to the developer.",
-    ].join("\n");
+  const details = SHOW_VERBOSE_ERRORS ? text : [
+    `Error: ${payload.message}`,
+    "",
+    "A runtime error occurred. Please copy this message and report it to the developer.",
+  ].join("\n");
 
   const existing = document.getElementById("fc-fatal-error-overlay");
   if (existing instanceof HTMLDivElement) {
@@ -600,19 +798,22 @@ function showFatalErrorOverlay(payload: {
 
   const overlay = document.createElement("div");
   overlay.id = "fc-fatal-error-overlay";
-  Object.assign(overlay.style, {
-    position: "fixed",
-    inset: "0",
-    zIndex: "2147483647",
-    background: "linear-gradient(180deg, #2e0000 0%, #8a0000 100%)",
-    color: "#ffe9e9",
-    padding: "24px",
-    boxSizing: "border-box",
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-    display: "flex",
-    flexDirection: "column",
-    gap: "12px",
-  } satisfies Partial<CSSStyleDeclaration>);
+  Object.assign(
+    overlay.style,
+    {
+      position: "fixed",
+      inset: "0",
+      zIndex: "2147483647",
+      background: "linear-gradient(180deg, #2e0000 0%, #8a0000 100%)",
+      color: "#ffe9e9",
+      padding: "24px",
+      boxSizing: "border-box",
+      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+      display: "flex",
+      flexDirection: "column",
+      gap: "12px",
+    } satisfies Partial<CSSStyleDeclaration>,
+  );
 
   const heading = document.createElement("h2");
   heading.textContent = "Runtime Error";
@@ -627,29 +828,35 @@ function showFatalErrorOverlay(payload: {
   const pre = document.createElement("pre");
   pre.textContent = details;
   pre.dataset.rawError = text;
-  Object.assign(pre.style, {
-    margin: "0",
-    padding: "12px",
-    border: "1px solid rgba(255, 210, 210, 0.4)",
-    borderRadius: "8px",
-    background: "rgba(20, 0, 0, 0.35)",
-    overflow: "auto",
-    whiteSpace: "pre-wrap",
-    wordBreak: "break-word",
-    flex: "1",
-  } satisfies Partial<CSSStyleDeclaration>);
+  Object.assign(
+    pre.style,
+    {
+      margin: "0",
+      padding: "12px",
+      border: "1px solid rgba(255, 210, 210, 0.4)",
+      borderRadius: "8px",
+      background: "rgba(20, 0, 0, 0.35)",
+      overflow: "auto",
+      whiteSpace: "pre-wrap",
+      wordBreak: "break-word",
+      flex: "1",
+    } satisfies Partial<CSSStyleDeclaration>,
+  );
 
   const copyButton = document.createElement("button");
   copyButton.textContent = "Copy Error to Clipboard";
-  Object.assign(copyButton.style, {
-    alignSelf: "flex-start",
-    border: "1px solid #ffd6d6",
-    borderRadius: "8px",
-    background: "rgba(255,255,255,0.08)",
-    color: "#ffe9e9",
-    padding: "8px 12px",
-    cursor: "pointer",
-  } satisfies Partial<CSSStyleDeclaration>);
+  Object.assign(
+    copyButton.style,
+    {
+      alignSelf: "flex-start",
+      border: "1px solid #ffd6d6",
+      borderRadius: "8px",
+      background: "rgba(255,255,255,0.08)",
+      color: "#ffe9e9",
+      padding: "8px 12px",
+      cursor: "pointer",
+    } satisfies Partial<CSSStyleDeclaration>,
+  );
   copyButton.addEventListener("click", () => {
     const raw = pre.dataset.rawError ?? pre.textContent ?? "";
     void navigator.clipboard.writeText(raw).then(() => {
@@ -690,12 +897,38 @@ function formatFatalError(payload: {
 }
 
 async function requestStepAdvance(): Promise<void> {
-  if (!sessionStarted || advancing) {
+  if (
+    !sessionStarted || changingSession || advancing || progressionBlocked() ||
+    session.status === "waiting" ||
+    advanceGate.viewId === null
+  ) {
     return;
   }
   advancing = true;
   try {
+    const result = await advanceGate.request((request) => {
+      rendererFrame.contentWindow?.postMessage(request, "*");
+    });
+    if (changingSession) return;
+    if (result === "revealed") return;
+    if (result !== "advance") {
+      if (result === "stale") {
+        await sendRenderCommands(
+          rendererFrame,
+          withoutTextReveal([
+            ...buildRenderSyncCommands(session.runtimeState.vars),
+            ...(session.getSuspendedRenderCommands() ?? []),
+          ]),
+          buildCurrentWaitEnvelope(),
+        );
+      }
+      renderJson(jsonViewer, {
+        error: "表示の確認に失敗しました。もう一度「次へ」を押してください。",
+      });
+      return;
+    }
     const renderCommands = await stepUntilRenderable();
+    if (changingSession) return;
     const output = {
       done: renderCommands === null,
       renderCommands: renderCommands ?? [],
@@ -707,7 +940,109 @@ async function requestStepAdvance(): Promise<void> {
   } catch {
     renderJson(jsonViewer, { error: "operation rejected" });
   } finally {
-    advancing = false;
+    finishAdvance();
+    await drainPendingWaitCompletions();
+  }
+}
+
+function queueSystemCommandEnvelope(envelope: OpaqueCommandEnvelope): void {
+  pendingSystemEnvelopes.push(envelope);
+}
+
+function drainSystemCommandEnvelopes(): OpaqueCommandEnvelope[] {
+  return pendingSystemEnvelopes.splice(0);
+}
+
+function buildCurrentWaitEnvelope(): OpaqueCommandEnvelope[] {
+  if (session.status !== "waiting" || session.currentWait === null) {
+    return [];
+  }
+  return [{
+    namespace: "system",
+    action: "wait",
+    payload: { ...session.currentWait },
+  }];
+}
+
+async function handleWaitCompletion(requestId: string | null): Promise<void> {
+  if (requestId === null) {
+    renderJson(jsonViewer, { error: "operation rejected" });
+    return;
+  }
+  if (!sessionStarted) {
+    return;
+  }
+  if (session.currentWait?.requestId !== requestId) {
+    console.warn("[f-core] stale wait completion ignored by host", {
+      currentRequestId: session.currentWait?.requestId ?? null,
+      requestId,
+    });
+    return;
+  }
+  if (advancing || changingSession || progressionBlocked()) {
+    pendingWaitCompletions.add(requestId);
+    return;
+  }
+  await resumeFromWait(requestId);
+}
+
+async function drainPendingWaitCompletions(): Promise<void> {
+  if (advancing || changingSession || progressionBlocked() || pendingWaitCompletions.size === 0) {
+    return;
+  }
+  if (!sessionStarted || session.status !== "waiting" || session.currentWait === null) {
+    pendingWaitCompletions.clear();
+    return;
+  }
+
+  const requestId = session.currentWait.requestId;
+  for (const pendingRequestId of [...pendingWaitCompletions]) {
+    if (pendingRequestId !== requestId) {
+      pendingWaitCompletions.delete(pendingRequestId);
+    }
+  }
+  if (!pendingWaitCompletions.delete(requestId)) {
+    return;
+  }
+  await resumeFromWait(requestId);
+}
+
+async function resumeFromWait(requestId: string | null): Promise<void> {
+  if (requestId === null) {
+    renderJson(jsonViewer, { error: "operation rejected" });
+    return;
+  }
+  if (!sessionStarted || changingSession) {
+    return;
+  }
+  if (advancing || progressionBlocked()) {
+    if (session.currentWait?.requestId === requestId) {
+      pendingWaitCompletions.add(requestId);
+    }
+    return;
+  }
+  advancing = true;
+  try {
+    await session.resume(requestId);
+    if (session.status === "waiting") {
+      return;
+    }
+    const renderCommands = await stepUntilRenderable();
+    if (changingSession) return;
+    const output = {
+      resumed: true,
+      done: renderCommands === null,
+      renderCommands: renderCommands ?? [],
+      currentLabel: session.currentLabel,
+      currentIndex: session.currentIndex,
+    };
+    renderJson(jsonViewer, output);
+    await sendRenderCommands(rendererFrame, output.renderCommands);
+  } catch (error) {
+    renderOperationRejected("wait-resume", error);
+  } finally {
+    finishAdvance();
+    await drainPendingWaitCompletions();
   }
 }
 
@@ -716,6 +1051,7 @@ function parseInputValue(value: unknown): VarValue | undefined {
     return undefined;
   }
   const record = value as Record<string, unknown>;
+  if (Object.keys(record).length !== 3) return undefined;
   if (record["type"] === "fcore.input") {
     const input = record["value"];
     return isVarValue(input) ? input : undefined;
@@ -728,11 +1064,33 @@ function parseInputValue(value: unknown): VarValue | undefined {
 }
 
 function isStepSignal(value: unknown): boolean {
-  return readMessageType(value) === "fcore.step";
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 3 && record.type === "fcore.step" &&
+    isViewId(record.viewId);
+}
+
+function isWaitCompleteSignal(value: unknown): boolean {
+  return readMessageType(value) === "fcore.waitComplete";
+}
+
+function isWaitErrorSignal(value: unknown): boolean {
+  return readMessageType(value) === "fcore.waitError";
+}
+
+function readWaitRequestId(value: unknown): string | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return null;
+  }
+  const requestId = (value as Record<string, unknown>)["requestId"];
+  return typeof requestId === "string" ? requestId : null;
 }
 
 function isToggleSystemMenuSignal(value: unknown): boolean {
-  return readMessageType(value) === "fcore.toggleSystemMenu";
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return Object.keys(record).length === 2 && record.type === "fcore.toggleSystemMenu" &&
+    (record.source === "escape" || record.source === "contextMenu");
 }
 
 function isVarValue(input: unknown): input is VarValue {
@@ -848,78 +1206,20 @@ function buildRenderSyncCommands(
   vars: Readonly<Record<string, VarValue>>,
 ): RenderCommand[] {
   const commands: RenderCommand[] = [
-    { type: "ClearSubtree", targetId: "fc-bg-layer" },
-    { type: "ClearSubtree", targetId: "fc-fg-layer" },
-    { type: "ClearSubtree", targetId: "fc-text-layer" },
+    { type: "ClearSubtree", targetId: "fc-layer-bg" },
+    { type: "ClearSubtree", targetId: "fc-layer-mid" },
+    { type: "ClearSubtree", targetId: "fc-layer-fg" },
+    { type: "ClearSubtree", targetId: "fc-layer-message" },
+    { type: "ClearSubtree", targetId: "fc-layer-system" },
   ];
 
-  const bgSrc = readAssetSrc(vars, ["current_bg", "last_bg_asset"]);
-  if (bgSrc !== null) {
-    commands.push({
-      type: "AppendNode",
-      parentId: "fc-bg-layer",
-      nodeId: "fc-bg-restored",
-      tag: "img",
-      src: bgSrc,
-    });
-  }
+  commands.push(...session.getMessageStyleRenderCommands());
+  commands.push(...session.getVisualRenderCommands());
 
-  const fgSrc = readAssetSrc(vars, ["current_fg", "last_fg_asset"]);
-  if (fgSrc !== null) {
-    commands.push({
-      type: "AppendNode",
-      parentId: "fc-fg-layer",
-      nodeId: "fc-fg-restored",
-      tag: "img",
-      src: fgSrc,
-    });
-  }
-
-  const lastSay = vars["last_say"];
-  if (typeof lastSay === "string" && lastSay.trim().length > 0) {
-    commands.push({
-      type: "AppendNode",
-      parentId: "fc-text-layer",
-      nodeId: "fc-say-restored",
-      tag: "span",
-      text: lastSay,
-    });
-  }
+  const lastSayCommand = restoreSayCommand(vars);
+  if (lastSayCommand !== null) commands.push(lastSayCommand);
 
   return commands;
-}
-
-function readAssetSrc(
-  vars: Readonly<Record<string, VarValue>>,
-  keys: string[],
-): string | null {
-  for (const key of keys) {
-    const value = vars[key];
-    if (typeof value === "string" && isSafeAssetFileName(value)) {
-      return value;
-    }
-  }
-  return null;
-}
-
-function isSafeAssetFileName(value: string): boolean {
-  if (!/^[A-Za-z0-9._-]{1,128}$/.test(value)) {
-    return false;
-  }
-  const lower = value.toLowerCase();
-  const dotIndex = lower.lastIndexOf(".");
-  if (dotIndex <= 0) {
-    return false;
-  }
-  const ext = lower.slice(dotIndex);
-  return (
-    ext === ".png" ||
-    ext === ".jpg" ||
-    ext === ".jpeg" ||
-    ext === ".webp" ||
-    ext === ".svg" ||
-    ext === ".gif"
-  );
 }
 
 async function playAudioByAsset(
@@ -965,20 +1265,46 @@ async function prepareRenderCommands(
 
   for (const command of renderCommands) {
     if (command.type === "ClearSubtree") {
-      clearLayerAssets(command.targetId);
+      clearRenderNodeSubtreeAssets(command.targetId);
       commands.push(command);
       continue;
     }
 
-    if (command.type === "AppendNode" && command.tag === "img" && typeof command.src === "string") {
+    if (command.type === "AppendNode" || command.type === "UpsertNode") {
+      trackRenderNode(command.nodeId, command.parentId);
+    }
+
+    if (
+      (command.type === "AppendNode" || command.type === "UpsertNode") &&
+      command.tag === "img" &&
+      typeof command.src === "string"
+    ) {
       const kind = inferAssetKind(command.parentId, command.src);
       const handle = await assetManager.ensure(command.src, {
         kind,
         priority: "high",
         protect: true,
       });
-      markAssetActive(handle.id, command.parentId);
+      markAssetActive(handle.id, command.nodeId);
       commands.push({ ...command, src: handle.objectUrl });
+      continue;
+    }
+
+    if (command.type === "UpdateNodeSrc") {
+      const kind = inferAssetKind(command.nodeId, command.src);
+      const handle = await assetManager.ensure(command.src, {
+        kind,
+        priority: "high",
+        protect: true,
+      });
+      markAssetActive(handle.id, command.nodeId);
+      commands.push({ ...command, src: handle.objectUrl });
+      continue;
+    }
+
+    if (command.type === "RemoveNode") {
+      clearRenderNodeSubtreeAssets(command.nodeId);
+      commands.push(command);
       continue;
     }
 
@@ -989,9 +1315,15 @@ async function prepareRenderCommands(
 }
 
 function handleReleaseAssets(ids: ReadonlyArray<string>): void {
+  boxBackgroundAssets.release(ids);
   assetManager.releaseMany(ids);
   for (const id of ids) {
     assetOwners.delete(id);
+  }
+  for (const [ownerId, assetId] of assetIdByOwner.entries()) {
+    if (ids.includes(assetId)) {
+      assetIdByOwner.delete(ownerId);
+    }
   }
   for (const [channel, id] of activeAudioByChannel.entries()) {
     if (ids.includes(id)) {
@@ -1001,36 +1333,58 @@ function handleReleaseAssets(ids: ReadonlyArray<string>): void {
   syncProtectedAssets();
 }
 
-function markAssetActive(id: string, parentId?: string): void {
-  if (typeof parentId !== "string" || parentId.trim().length === 0) {
+function markAssetActive(id: string, nodeId?: string): void {
+  if (typeof nodeId !== "string" || nodeId.trim().length === 0) {
     return;
   }
-  addAssetOwner(id, layerOwnerId(parentId));
+  const ownerId = renderNodeOwnerId(nodeId);
+  const previousAssetId = assetIdByOwner.get(ownerId);
+  if (previousAssetId !== undefined && previousAssetId !== id) {
+    removeAssetOwner(previousAssetId, ownerId);
+  }
+
+  addAssetOwner(id, ownerId);
+  assetIdByOwner.set(ownerId, id);
+  syncProtectedAssets();
 }
 
-function clearLayerAssets(parentId: string): void {
-  if (typeof parentId !== "string" || parentId.trim().length === 0) {
+function clearRenderNodeSubtreeAssets(nodeId: string): void {
+  if (typeof nodeId !== "string" || nodeId.trim().length === 0) {
     return;
   }
-  removeOwnerFromAllAssets(layerOwnerId(parentId));
+  const ownerIds = collectRenderNodeOwnerIdsInSubtree(nodeId);
+  ownerIds.add(layerOwnerId(nodeId));
+
+  for (const ownerId of ownerIds) {
+    removeOwnerFromAllAssets(ownerId);
+    assetIdByOwner.delete(ownerId);
+  }
+  removeRenderNodeTrackingInSubtree(nodeId);
+  syncProtectedAssets();
 }
 
 function resetActiveAssetsProtection(): void {
+  boxBackgroundAssets.reset();
   assetOwners.clear();
+  assetIdByOwner.clear();
+  renderNodeParents.clear();
   activeAudioByChannel.clear();
   syncProtectedAssets();
 }
 
 function syncProtectedAssets(): void {
-  assetManager.setProtected(Array.from(assetOwners.keys()));
+  assetManager.setProtected([...assetOwners.keys(), ...boxBackgroundAssets.protectedIds()]);
 }
 
 function inferAssetKind(parentId: string, src: string): AssetKind {
   const lower = src.toLowerCase();
-  if (lower.includes("/bg/") || parentId === "fc-bg-layer") {
+  if (lower.includes("/bg/") || parentId === "fc-layer-bg") {
     return "bg";
   }
-  if (lower.includes("/fg/") || parentId === "fc-fg-layer") {
+  if (lower.includes("/mid/") || lower.includes("/fg/") || parentId === "fc-layer-mid") {
+    return "fg";
+  }
+  if (parentId === "fc-layer-fg") {
     return "fg";
   }
   if (lower.includes("/voice/")) {
@@ -1090,8 +1444,55 @@ function removeOwnerFromAllAssets(ownerId: string): void {
   }
 }
 
+function trackRenderNode(nodeId: string, parentId: string): void {
+  if (nodeId.trim().length === 0 || parentId.trim().length === 0) {
+    return;
+  }
+  renderNodeParents.set(nodeId, parentId);
+}
+
+function collectRenderNodeOwnerIdsInSubtree(rootNodeId: string): Set<string> {
+  const ownerIds = new Set<string>([renderNodeOwnerId(rootNodeId)]);
+  for (const nodeId of renderNodeParents.keys()) {
+    if (isRenderNodeInSubtree(nodeId, rootNodeId)) {
+      ownerIds.add(renderNodeOwnerId(nodeId));
+    }
+  }
+  return ownerIds;
+}
+
+function removeRenderNodeTrackingInSubtree(rootNodeId: string): void {
+  for (const nodeId of Array.from(renderNodeParents.keys())) {
+    if (isRenderNodeInSubtree(nodeId, rootNodeId)) {
+      renderNodeParents.delete(nodeId);
+    }
+  }
+}
+
+function isRenderNodeInSubtree(nodeId: string, rootNodeId: string): boolean {
+  if (nodeId === rootNodeId) {
+    return true;
+  }
+
+  const seen = new Set<string>();
+  let current: string | undefined = nodeId;
+  while (current !== undefined && !seen.has(current)) {
+    seen.add(current);
+    const parentId = renderNodeParents.get(current);
+    if (parentId === rootNodeId) {
+      return true;
+    }
+    current = parentId;
+  }
+  return false;
+}
+
 function layerOwnerId(parentId: string): string {
   return `layer:${parentId}`;
+}
+
+function renderNodeOwnerId(nodeId: string): string {
+  return `node:${nodeId}`;
 }
 
 function audioOwnerId(channel: "bgm" | "se" | "voice"): string {
